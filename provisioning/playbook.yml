@@ -81,6 +81,20 @@
     ansible_shell_type: powershell
 
   tasks:
+    - name: Ensure OpenSSH DefaultShell is PowerShell and SSH firewall stays open
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Stop'
+        $p = 'HKLM:\SOFTWARE\OpenSSH'
+        New-Item -Path $p -Force | Out-Null
+        Set-ItemProperty -Path $p -Name DefaultShell -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+        if (-not (Get-NetFirewallRule -DisplayName 'MCTE-SSH' -ErrorAction SilentlyContinue)) {
+          New-NetFirewallRule -DisplayName 'MCTE-SSH' -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow -Profile Any | Out-Null
+        } else {
+          Set-NetFirewallRule -DisplayName 'MCTE-SSH' -Profile Any -Enabled True -Action Allow | Out-Null
+        }
+        "DefaultShell=" + (Get-ItemProperty -Path $p -Name DefaultShell).DefaultShell
+      changed_when: false
+
     - name: Install Sysmon and enable endpoint audit channels
       ansible.windows.win_shell: |
         $ErrorActionPreference = 'Stop'
@@ -96,44 +110,46 @@
         }
         if (-not (Test-Path $sysmonExe)) { throw 'Sysmon64.exe missing after download' }
 
-        @'
-<Sysmon schemaversion="4.90">
-  <HashAlgorithms>md5,sha256</HashAlgorithms>
-  <EventFiltering>
-    <RuleGroup name="process" groupRelation="or">
-      <ProcessCreate onmatch="include">
-        <Image condition="end with">cmd.exe</Image>
-        <Image condition="end with">powershell.exe</Image>
-        <Image condition="end with">pwsh.exe</Image>
-        <Image condition="end with">wscript.exe</Image>
-        <Image condition="end with">cscript.exe</Image>
-        <Image condition="end with">mshta.exe</Image>
-        <Image condition="end with">rundll32.exe</Image>
-        <Image condition="end with">regsvr32.exe</Image>
-        <Image condition="contains">\\Temp\\</Image>
-        <Image condition="contains">\\Downloads\\</Image>
-      </ProcessCreate>
-    </RuleGroup>
-    <RuleGroup name="network" groupRelation="or">
-      <NetworkConnect onmatch="include">
-        <Image condition="end with">powershell.exe</Image>
-        <Image condition="end with">cmd.exe</Image>
-        <DestinationPort condition="is">445</DestinationPort>
-        <DestinationPort condition="is">3389</DestinationPort>
-        <DestinationPort condition="is">5985</DestinationPort>
-      </NetworkConnect>
-    </RuleGroup>
-    <RuleGroup name="file" groupRelation="or">
-      <FileCreate onmatch="include">
-        <TargetFilename condition="end with">.ps1</TargetFilename>
-        <TargetFilename condition="end with">.bat</TargetFilename>
-        <TargetFilename condition="end with">.exe</TargetFilename>
-        <TargetFilename condition="end with">.dll</TargetFilename>
-      </FileCreate>
-    </RuleGroup>
-  </EventFiltering>
-</Sysmon>
-'@ | Set-Content -Path $sysmonCfg -Encoding UTF8
+        # Keep Sysmon XML as indented PowerShell strings so YAML literal blocks stay valid.
+        $sysmonXml = @(
+          '<Sysmon schemaversion="4.90">',
+          '  <HashAlgorithms>md5,sha256</HashAlgorithms>',
+          '  <EventFiltering>',
+          '    <RuleGroup name="process" groupRelation="or">',
+          '      <ProcessCreate onmatch="include">',
+          '        <Image condition="end with">cmd.exe</Image>',
+          '        <Image condition="end with">powershell.exe</Image>',
+          '        <Image condition="end with">pwsh.exe</Image>',
+          '        <Image condition="end with">wscript.exe</Image>',
+          '        <Image condition="end with">cscript.exe</Image>',
+          '        <Image condition="end with">mshta.exe</Image>',
+          '        <Image condition="end with">rundll32.exe</Image>',
+          '        <Image condition="end with">regsvr32.exe</Image>',
+          '        <Image condition="contains">\Temp\</Image>',
+          '        <Image condition="contains">\Downloads\</Image>',
+          '      </ProcessCreate>',
+          '    </RuleGroup>',
+          '    <RuleGroup name="network" groupRelation="or">',
+          '      <NetworkConnect onmatch="include">',
+          '        <Image condition="end with">powershell.exe</Image>',
+          '        <Image condition="end with">cmd.exe</Image>',
+          '        <DestinationPort condition="is">445</DestinationPort>',
+          '        <DestinationPort condition="is">3389</DestinationPort>',
+          '        <DestinationPort condition="is">5985</DestinationPort>',
+          '      </NetworkConnect>',
+          '    </RuleGroup>',
+          '    <RuleGroup name="file" groupRelation="or">',
+          '      <FileCreate onmatch="include">',
+          '        <TargetFilename condition="end with">.ps1</TargetFilename>',
+          '        <TargetFilename condition="end with">.bat</TargetFilename>',
+          '        <TargetFilename condition="end with">.exe</TargetFilename>',
+          '        <TargetFilename condition="end with">.dll</TargetFilename>',
+          '      </FileCreate>',
+          '    </RuleGroup>',
+          '  </EventFiltering>',
+          '</Sysmon>'
+        ) -join "`r`n"
+        Set-Content -Path $sysmonCfg -Value $sysmonXml -Encoding UTF8
 
         $svc = Get-Service -Name Sysmon64 -ErrorAction SilentlyContinue
         if (-not $svc) {
@@ -149,7 +165,6 @@
         auditpol /set /subcategory:"Special Logon" /success:enable /failure:enable | Out-Null
         auditpol /set /subcategory:"Process Creation" /success:enable /failure:enable | Out-Null
         auditpol /set /subcategory:"Account Lockout" /success:enable /failure:enable | Out-Null
-        wevtutil sl Security /e:true | Out-Null
         wevtutil sl Microsoft-Windows-Sysmon/Operational /e:true | Out-Null
         "sysmon_service=" + (Get-Service Sysmon64 -ErrorAction SilentlyContinue).Status
       register: sysmon_state
@@ -168,38 +183,45 @@
         $raw = [regex]::Replace($raw, '<address>.*?</address>', "<address>$mgr</address>")
         $raw = [regex]::Replace($raw, '(?s)\s*<!-- BEGIN MCTE VM IDENTITY -->.*?<!-- END MCTE VM IDENTITY -->\s*', "`r`n")
         $raw = [regex]::Replace($raw, '(?s)\s*<!-- BEGIN MCTE ENDPOINT LOGS -->.*?<!-- END MCTE ENDPOINT LOGS -->\s*', "`r`n")
-        $labels = @"
-        <!-- BEGIN MCTE VM IDENTITY -->
-        <labels>
-          <label key="team">{{ mcte_team }}</label>
-          <label key="arena_id">{{ mcte_arena_id }}</label>
-          <label key="sandbox_id">{{ mcte_sandbox_id }}</label>
-          <label key="exercise_id">{{ mcte_exercise_id }}</label>
-          <label key="vm_id">{{ mcte_vm_id }}</label>
-        </labels>
-        <!-- END MCTE VM IDENTITY -->
-        <!-- BEGIN MCTE ENDPOINT LOGS -->
-        <localfile>
-          <log_format>eventchannel</log_format>
-          <location>Microsoft-Windows-Sysmon/Operational</location>
-        </localfile>
-        <localfile>
-          <log_format>eventchannel</log_format>
-          <location>Security</location>
-        </localfile>
-        <localfile>
-          <log_format>eventchannel</log_format>
-          <location>System</location>
-        </localfile>
-        <localfile>
-          <log_format>eventchannel</log_format>
-          <location>Microsoft-Windows-PowerShell/Operational</location>
-        </localfile>
-        <!-- END MCTE ENDPOINT LOGS -->
-        "@
+        $raw = [regex]::Replace($raw, '(?s)\s*<labels>.*?</labels>\s*', "`r`n")
+        if ($raw -match '<enrollment>') {
+          $raw = [regex]::Replace($raw, '(?s)<enrollment>.*?</enrollment>', '<enrollment><enabled>no</enabled></enrollment>')
+        } else {
+          $raw = $raw -replace '</client>', "<enrollment><enabled>no</enabled></enrollment>`r`n  </client>"
+        }
+        $labels = @(
+          '<!-- BEGIN MCTE VM IDENTITY -->',
+          '<labels>',
+          '  <label key="team">{{ mcte_team }}</label>',
+          '  <label key="arena_id">{{ mcte_arena_id }}</label>',
+          '  <label key="sandbox_id">{{ mcte_sandbox_id }}</label>',
+          '  <label key="exercise_id">{{ mcte_exercise_id }}</label>',
+          '  <label key="vm_id">{{ mcte_vm_id }}</label>',
+          '</labels>',
+          '<!-- END MCTE VM IDENTITY -->',
+          '<!-- BEGIN MCTE ENDPOINT LOGS -->',
+          '<localfile>',
+          '  <log_format>eventchannel</log_format>',
+          '  <location>Microsoft-Windows-Sysmon/Operational</location>',
+          '</localfile>',
+          '<localfile>',
+          '  <log_format>eventchannel</log_format>',
+          '  <location>Security</location>',
+          '</localfile>',
+          '<localfile>',
+          '  <log_format>eventchannel</log_format>',
+          '  <location>System</location>',
+          '</localfile>',
+          '<localfile>',
+          '  <log_format>eventchannel</log_format>',
+          '  <location>Microsoft-Windows-PowerShell/Operational</location>',
+          '</localfile>',
+          '<!-- END MCTE ENDPOINT LOGS -->'
+        ) -join "`r`n"
         if ($raw -notmatch '</ossec_config>') { throw 'ossec.conf missing closing tag' }
         $raw = $raw -replace '</ossec_config>', ($labels + "`r`n</ossec_config>")
-        Set-Content -Path $conf -Value $raw -Encoding utf8
+        $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllText($conf, $raw, $utf8NoBom)
         (Select-String -Path $conf -Pattern '<address>|Sysmon|sandbox_id').Line
 
         New-Item -ItemType Directory -Force -Path 'C:\ProgramData\mcte' | Out-Null
@@ -213,9 +235,17 @@
         } | ConvertTo-Json | Set-Content -Path 'C:\ProgramData\mcte\vm-identity.json' -Encoding utf8
 
         Stop-Service WazuhSvc -ErrorAction SilentlyContinue
-        $needReg = (-not (Test-Path $keys)) -or ((Get-Item $keys -ErrorAction SilentlyContinue).Length -eq 0)
+        $name = '{{ inventory_hostname }}'
+        $needReg = $true
+        if (Test-Path $keys) {
+          $keyLine = (Get-Content $keys -ErrorAction SilentlyContinue | Select-Object -First 1)
+          if ($keyLine -and ($keyLine -match ("\s" + [regex]::Escape($name) + "\s"))) {
+            $needReg = $false
+          } else {
+            Set-Content -Path $keys -Value '' -Encoding ascii -NoNewline
+          }
+        }
         if ($needReg -and (Test-Path $auth)) {
-          $name = '{{ inventory_hostname }}'
           & $auth -m $mgr -p 1515 -A $name
           "agent-auth exit=$LASTEXITCODE name=$name"
         } else {
