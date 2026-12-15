@@ -1,0 +1,260 @@
+- name: Configure restricted Wazuh network connectivity
+  hosts: man
+  become: true
+  gather_facts: true
+
+  vars:
+    wazuh_manager_address: "10.10.1.17"
+    wazuh_allowed_ports:
+      - "1514"
+      - "1515"
+    sandbox_ingress_interface: "ens5"
+
+  tasks:
+    - name: Identify outgoing interface towards Wazuh Manager
+      ansible.builtin.command:
+        cmd: "ip -4 route get {{ wazuh_manager_address }}"
+      register: wazuh_route
+      changed_when: false
+
+    - name: Identify Wazuh outgoing interface
+      ansible.builtin.set_fact:
+        wazuh_out_interface: "{{ wazuh_route.stdout | regex_search('(?<=dev )[^ ]+') }}"
+
+    - name: Validate network interfaces
+      ansible.builtin.assert:
+        that:
+          - sandbox_ingress_interface in ansible_interfaces
+          - wazuh_out_interface in ansible_interfaces
+          - sandbox_ingress_interface != wazuh_out_interface
+          - ansible_facts.default_ipv4.interface == wazuh_out_interface
+
+    - name: Allow restricted Wazuh communication
+      ansible.builtin.iptables:
+        table: filter
+        chain: FORWARD
+        action: insert
+        rule_num: 1
+        in_interface: "{{ sandbox_ingress_interface }}"
+        out_interface: "{{ wazuh_out_interface }}"
+        destination: "{{ wazuh_manager_address }}/32"
+        protocol: tcp
+        destination_port: "{{ item }}"
+        ctstate:
+          - NEW
+          - ESTABLISHED
+        jump: ACCEPT
+        comment: "MCTE restricted Wazuh connectivity"
+        state: present
+      loop: "{{ wazuh_allowed_ports }}"
+
+    - name: Allow established Wazuh response traffic
+      ansible.builtin.iptables:
+        table: filter
+        chain: FORWARD
+        action: insert
+        rule_num: 1
+        in_interface: "{{ wazuh_out_interface }}"
+        out_interface: "{{ sandbox_ingress_interface }}"
+        source: "{{ wazuh_manager_address }}/32"
+        protocol: tcp
+        source_port: "{{ item }}"
+        ctstate:
+          - ESTABLISHED
+        jump: ACCEPT
+        comment: "MCTE Wazuh response traffic"
+        state: present
+      loop: "{{ wazuh_allowed_ports }}"
+
+# Windows over SSH. gather_facts stays off: fact gathering fails on Windows SSH.
+- name: Configure MCTE Windows-SecurityMonitoring-Workstation VM
+  hosts: mcte-windows
+  gather_facts: false
+
+  vars:
+    wazuh_manager_address: "10.10.1.17"
+    mcte_team: "Blue"
+    mcte_arena_id: "ARENA-TEST-001"
+    mcte_sandbox_id: "SANDBOX-WINDOWS_SECURITYMONITORING-001"
+    mcte_exercise_id: "EXERCISE-TEST-001"
+    mcte_vm_id: "{{ inventory_hostname }}"
+    ansible_shell_type: powershell
+
+  tasks:
+    - name: Install Sysmon and enable endpoint audit channels
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Stop'
+        New-Item -ItemType Directory -Force -Path 'C:\ProgramData\mcte','C:\ProgramData\mcte\sysmon' | Out-Null
+        $sysmonDir = 'C:\ProgramData\mcte\sysmon'
+        $sysmonExe = Join-Path $sysmonDir 'Sysmon64.exe'
+        $sysmonCfg = Join-Path $sysmonDir 'sysmon-mcte.xml'
+
+        if (-not (Test-Path $sysmonExe)) {
+          $zip = Join-Path $env:TEMP 'Sysmon.zip'
+          Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Sysmon.zip' -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $sysmonDir -Force
+        }
+        if (-not (Test-Path $sysmonExe)) { throw 'Sysmon64.exe missing after download' }
+
+        @'
+<Sysmon schemaversion="4.90">
+  <HashAlgorithms>md5,sha256</HashAlgorithms>
+  <EventFiltering>
+    <RuleGroup name="process" groupRelation="or">
+      <ProcessCreate onmatch="include">
+        <Image condition="end with">cmd.exe</Image>
+        <Image condition="end with">powershell.exe</Image>
+        <Image condition="end with">pwsh.exe</Image>
+        <Image condition="end with">wscript.exe</Image>
+        <Image condition="end with">cscript.exe</Image>
+        <Image condition="end with">mshta.exe</Image>
+        <Image condition="end with">rundll32.exe</Image>
+        <Image condition="end with">regsvr32.exe</Image>
+        <Image condition="contains">\\Temp\\</Image>
+        <Image condition="contains">\\Downloads\\</Image>
+      </ProcessCreate>
+    </RuleGroup>
+    <RuleGroup name="network" groupRelation="or">
+      <NetworkConnect onmatch="include">
+        <Image condition="end with">powershell.exe</Image>
+        <Image condition="end with">cmd.exe</Image>
+        <DestinationPort condition="is">445</DestinationPort>
+        <DestinationPort condition="is">3389</DestinationPort>
+        <DestinationPort condition="is">5985</DestinationPort>
+      </NetworkConnect>
+    </RuleGroup>
+    <RuleGroup name="file" groupRelation="or">
+      <FileCreate onmatch="include">
+        <TargetFilename condition="end with">.ps1</TargetFilename>
+        <TargetFilename condition="end with">.bat</TargetFilename>
+        <TargetFilename condition="end with">.exe</TargetFilename>
+        <TargetFilename condition="end with">.dll</TargetFilename>
+      </FileCreate>
+    </RuleGroup>
+  </EventFiltering>
+</Sysmon>
+'@ | Set-Content -Path $sysmonCfg -Encoding UTF8
+
+        $svc = Get-Service -Name Sysmon64 -ErrorAction SilentlyContinue
+        if (-not $svc) {
+          & $sysmonExe -accepteula -i $sysmonCfg
+          "sysmon_install_exit=$LASTEXITCODE"
+        } else {
+          & $sysmonExe -accepteula -c $sysmonCfg
+          "sysmon_config_exit=$LASTEXITCODE"
+        }
+
+        auditpol /set /subcategory:"Logon" /success:enable /failure:enable | Out-Null
+        auditpol /set /subcategory:"Logoff" /success:enable /failure:enable | Out-Null
+        auditpol /set /subcategory:"Special Logon" /success:enable /failure:enable | Out-Null
+        auditpol /set /subcategory:"Process Creation" /success:enable /failure:enable | Out-Null
+        auditpol /set /subcategory:"Account Lockout" /success:enable /failure:enable | Out-Null
+        wevtutil sl Security /e:true | Out-Null
+        wevtutil sl Microsoft-Windows-Sysmon/Operational /e:true | Out-Null
+        "sysmon_service=" + (Get-Service Sysmon64 -ErrorAction SilentlyContinue).Status
+      register: sysmon_state
+      changed_when: false
+
+    - name: Point the Windows agent at the manager, enroll, and apply MCTE labels
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Continue'
+        $mgr = '{{ wazuh_manager_address }}'
+        $conf = 'C:\Program Files (x86)\ossec-agent\ossec.conf'
+        $keys = 'C:\Program Files (x86)\ossec-agent\client.keys'
+        $auth = 'C:\Program Files (x86)\ossec-agent\agent-auth.exe'
+        if (-not (Test-Path $conf)) { throw "ossec.conf missing" }
+
+        $raw = Get-Content $conf -Raw
+        $raw = [regex]::Replace($raw, '<address>.*?</address>', "<address>$mgr</address>")
+        $raw = [regex]::Replace($raw, '(?s)\s*<!-- BEGIN MCTE VM IDENTITY -->.*?<!-- END MCTE VM IDENTITY -->\s*', "`r`n")
+        $raw = [regex]::Replace($raw, '(?s)\s*<!-- BEGIN MCTE ENDPOINT LOGS -->.*?<!-- END MCTE ENDPOINT LOGS -->\s*', "`r`n")
+        $labels = @"
+        <!-- BEGIN MCTE VM IDENTITY -->
+        <labels>
+          <label key="team">{{ mcte_team }}</label>
+          <label key="arena_id">{{ mcte_arena_id }}</label>
+          <label key="sandbox_id">{{ mcte_sandbox_id }}</label>
+          <label key="exercise_id">{{ mcte_exercise_id }}</label>
+          <label key="vm_id">{{ mcte_vm_id }}</label>
+        </labels>
+        <!-- END MCTE VM IDENTITY -->
+        <!-- BEGIN MCTE ENDPOINT LOGS -->
+        <localfile>
+          <log_format>eventchannel</log_format>
+          <location>Microsoft-Windows-Sysmon/Operational</location>
+        </localfile>
+        <localfile>
+          <log_format>eventchannel</log_format>
+          <location>Security</location>
+        </localfile>
+        <localfile>
+          <log_format>eventchannel</log_format>
+          <location>System</location>
+        </localfile>
+        <localfile>
+          <log_format>eventchannel</log_format>
+          <location>Microsoft-Windows-PowerShell/Operational</location>
+        </localfile>
+        <!-- END MCTE ENDPOINT LOGS -->
+        "@
+        if ($raw -notmatch '</ossec_config>') { throw 'ossec.conf missing closing tag' }
+        $raw = $raw -replace '</ossec_config>', ($labels + "`r`n</ossec_config>")
+        Set-Content -Path $conf -Value $raw -Encoding utf8
+        (Select-String -Path $conf -Pattern '<address>|Sysmon|sandbox_id').Line
+
+        New-Item -ItemType Directory -Force -Path 'C:\ProgramData\mcte' | Out-Null
+        @{
+          team = '{{ mcte_team }}'
+          arena_id = '{{ mcte_arena_id }}'
+          sandbox_id = '{{ mcte_sandbox_id }}'
+          exercise_id = '{{ mcte_exercise_id }}'
+          vm_id = '{{ mcte_vm_id }}'
+          hostname = $env:COMPUTERNAME
+        } | ConvertTo-Json | Set-Content -Path 'C:\ProgramData\mcte\vm-identity.json' -Encoding utf8
+
+        Stop-Service WazuhSvc -ErrorAction SilentlyContinue
+        $needReg = (-not (Test-Path $keys)) -or ((Get-Item $keys -ErrorAction SilentlyContinue).Length -eq 0)
+        if ($needReg -and (Test-Path $auth)) {
+          $name = '{{ inventory_hostname }}'
+          & $auth -m $mgr -p 1515 -A $name
+          "agent-auth exit=$LASTEXITCODE name=$name"
+        } else {
+          "registration skipped needReg=$needReg"
+        }
+        Set-Service WazuhSvc -StartupType Automatic
+        Start-Service WazuhSvc
+        Start-Sleep -Seconds 15
+        "service=" + (Get-Service WazuhSvc).Status
+        "keys_bytes=" + ((Get-Item $keys -ErrorAction SilentlyContinue).Length)
+      register: win_state
+      changed_when: false
+
+    - name: Generate endpoint activity for investigation
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Continue'
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+        New-Item -ItemType Directory -Force -Path 'C:\ProgramData\mcte\exercise' | Out-Null
+        Set-Content -Path "C:\ProgramData\mcte\exercise\probe-$stamp.ps1" -Value "Write-Output 'security monitoring probe'" -Encoding utf8
+        powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\mcte\exercise\probe-$stamp.ps1" | Out-Null
+        cmd /c "whoami & hostname" | Out-Null
+        # failed logon style noise for Security channel investigation
+        $p = ConvertTo-SecureString 'WrongPass1!' -AsPlainText -Force
+        $cred = New-Object System.Management.Automation.PSCredential('mcte-baduser', $p)
+        try { Start-Process notepad.exe -Credential $cred -ErrorAction Stop } catch { "failed_logon_attempted" }
+        Start-Sleep -Seconds 5
+        "sysmon_events=" + @(Get-WinEvent -LogName 'Microsoft-Windows-Sysmon/Operational' -MaxEvents 5 -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ','
+        "security_events=" + @(Get-WinEvent -FilterHashtable @{ LogName='Security'; StartTime=(Get-Date).AddMinutes(-10) } -MaxEvents 5 -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) -join ','
+      register: endpoint_activity
+      changed_when: false
+
+    - name: Show Sysmon install state
+      ansible.builtin.debug:
+        msg: "{{ sysmon_state.stdout_lines | default(['no output']) }}"
+
+    - name: Show the Windows agent state
+      ansible.builtin.debug:
+        msg: "{{ win_state.stdout_lines | default(['no output']) }}"
+
+    - name: Show endpoint activity
+      ansible.builtin.debug:
+        msg: "{{ endpoint_activity.stdout_lines | default(['no output']) }}"
